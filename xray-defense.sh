@@ -13,15 +13,16 @@
 #     8) Antiscanner (сканеры/гос-сети)
 #     9) Логи дропов / топ атакующих
 #    10) Общий белый список (Whitelist) — действует на ВСЕ модули выше
-#    11) Обновление скрипта с GitHub
-#    12) Полное удаление xray-defense
+#    11) Защищаемые порты (TCP) — единый список для всех L3/L4-модулей
+#    12) Обновление скрипта с GitHub
+#    13) Полное удаление xray-defense
 #
 # Запуск:  sudo bash xray-defense.sh  (после первого запуска: xray-defense)
 #
 set -uo pipefail   # НЕ -e: меню должно переживать ошибки отдельных команд
 
 # ============================ КОНФИГ ========================================
-SCRIPT_VERSION="3.3.1"
+SCRIPT_VERSION="3.4.0"
 UPDATE_REPO="highAnge/xray-defense"
 UPDATE_BRANCH="main"
 UPDATE_URL="https://raw.githubusercontent.com/${UPDATE_REPO}/${UPDATE_BRANCH}/xray-defense.sh"
@@ -32,6 +33,7 @@ BIN_WRAPPER="/usr/local/bin/xray-defense"
 CONFIG_FILE="$CONFIG_DIR/menu.conf"
 WHITELIST_FILE="$CONFIG_DIR/whitelist.txt"
 WL_HELPER="$CONFIG_DIR/whitelist-ipset.sh"
+PORTS_HELPER="$CONFIG_DIR/ports-iptables.sh"
 CS_WL_FILE="/etc/crowdsec/parsers/s02-enrich/xray-whitelist.yaml"
 
 XDP_DIR="$CONFIG_DIR/xdp-synguard"
@@ -42,10 +44,11 @@ SCANNER_DIR="$CONFIG_DIR/scanner-guard"
 LOG_PATH="/var/log/remnanode/access.log"
 
 # значения по умолчанию (перекрываются из CONFIG_FILE)
-PORT=443
+PORTS="443"               # защищаемые TCP-порты через запятую (напр. 443,8443)
+PORT="443"                # устаревшее поле (синхронизируется с первым портом из PORTS)
 IPT_THRESHOLD=50          # iptables: SYN/сек на один IP
 IPT_BURST=200
-XDP_THRESHOLD=100          # XDP: SYN/сек на один IP
+XDP_THRESHOLD=100         # XDP: SYN/сек на один IP
 XRAY_FLOOD_CAP=700        # capacity для xray-target-flood
 XRAY_SMTP_CAP=5           # capacity для xray-smtp-abuse
 GEOBLOCK_COUNTRIES=""     # ISO-коды стран для блокировки, через запятую (напр. CN,IN)
@@ -74,10 +77,116 @@ read_num() {
     local v
     read -rp "$1 [$2]: " v
     if [[ -z "$v" ]]; then NUM="$2"; return 0; fi
-    if [[ "$v" =~ ^[0-9]+$ ]] && (( v >= 1 && v <= ${3:-4294967295} )); then
-        NUM="$v"; return 0
+    if [[ "$v" =~ ^[0-9]+$ ]] && (( 10#$v >= 1 && 10#$v <= ${3:-4294967295} )); then
+        NUM="$((10#$v))"; return 0
     fi
     warn "некорректное значение «$v» — оставлено $2"; NUM="$2"; return 1
+}
+
+valid_port() {
+    [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
+
+normalize_ports() {
+    local raw="${1:-}" out="" tok p
+    local -a toks=()
+    raw="${raw//,/ }"
+    read -ra toks <<< "$raw"
+    (( ${#toks[@]} == 0 )) && return 0
+    for tok in "${toks[@]}"; do
+        tok="${tok%\"}"; tok="${tok#\"}"
+        tok="${tok%\'}"; tok="${tok#\'}"
+        valid_port "$tok" || continue
+        p="$((10#$tok))"
+        [[ ",$out," == *",$p,"* ]] && continue
+        out="${out:+$out,}$p"
+    done
+    echo "$out"
+}
+
+ports_count() {
+    local -a arr=()
+    IFS=',' read -ra arr <<< "$PORTS"
+    echo "${#arr[@]}"
+}
+
+ports_has() {
+    local target="$1"
+    valid_port "$target" || return 1
+    [[ ",$PORTS," == *",$((10#$target)),"* ]]
+}
+
+detect_ssh_ports() {
+    local p=""
+    local -a raw=()
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        p="$(awk '{print $4}' <<< "$SSH_CONNECTION" 2>/dev/null || true)"
+        valid_port "$p" && raw+=("$((10#$p))")
+    fi
+    if [[ -f /etc/ssh/sshd_config ]]; then
+        while read -r p; do
+            valid_port "$p" && raw+=("$((10#$p))")
+        done < <(grep -hEi '^[[:space:]]*Port[[:space:]]+[0-9]+' \
+            /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null | awk '{print $2}')
+    fi
+    (( ${#raw[@]} == 0 )) && raw=(22)
+    printf '%s\n' "${raw[@]}" | sort -un
+}
+
+confirm_ssh_ports() {
+    local new_csv="$1" old_csv="$2" sp
+    local -a ssh_ports=() risky=()
+    while read -r sp; do
+        [[ -n "$sp" ]] && ssh_ports+=("$sp")
+    done < <(detect_ssh_ports)
+    if (( ${#ssh_ports[@]} > 0 )); then
+        for sp in "${ssh_ports[@]}"; do
+            if [[ ",$new_csv," == *",$sp,"* && ",$old_csv," != *",$sp,"* ]]; then
+                risky+=("$sp")
+            fi
+        done
+    fi
+    (( ${#risky[@]} == 0 )) && return 0
+    warn "Порт(ы) ${risky[*]} используются для SSH — GeoIP L3 / Antiscanner / connlimit могут отрезать доступ."
+    warn "Перед добавлением убедись, что твой IP внесён в общий белый список (п. 10)."
+    confirm "Точно добавить SSH-порт(ы) ${risky[*]} в общий список?"
+}
+
+# валидированный ввод списка TCP-портов: read_ports_prompt "промпт" "$текущие" ; результат в $PORTS_RES
+PORTS_RES=""
+read_ports_prompt() {
+    local prompt="$1" current="$2" raw out="" tok p
+    local -a toks=()
+    read -rp "$prompt [$current]: " raw
+    if [[ -z "$raw" ]]; then
+        PORTS_RES="$current"
+        return 0
+    fi
+    raw="${raw//,/ }"
+    read -ra toks <<< "$raw"
+    if (( ${#toks[@]} > 0 )); then
+        for tok in "${toks[@]}"; do
+            if ! valid_port "$tok"; then
+                warn "некорректный порт — пропущен: $tok"
+                continue
+            fi
+            p="$((10#$tok))"
+            [[ ",$out," == *",$p,"* ]] && continue
+            out="${out:+$out,}$p"
+        done
+    fi
+    if [[ -z "$out" ]]; then
+        warn "не указано ни одного корректного порта — оставлено $current"
+        PORTS_RES="$current"
+        return 1
+    fi
+    if ! confirm_ssh_ports "$out" "$current"; then
+        warn "изменение портов отменено — оставлено $current"
+        PORTS_RES="$current"
+        return 1
+    fi
+    PORTS_RES="$out"
+    return 0
 }
 
 ensure_syncookies() {
@@ -143,22 +252,43 @@ need_root() {
 
 load_conf() {
     [[ -f "$CONFIG_FILE" ]] || return 0
-    local key val
+    local key val has_ports=0 has_port=0 raw_ports="" raw_port=""
     while IFS='=' read -r key val; do
         key="${key// /}"
         [[ -z "$key" || "$key" == \#* ]] && continue
         case "$key" in
-            PORT|IPT_THRESHOLD|IPT_BURST|XDP_THRESHOLD|XRAY_FLOOD_CAP|XRAY_SMTP_CAP|IFACE|GEOBLOCK_COUNTRIES|CONNLIMIT|SCANNER_LISTS|DROP_LOG) ;;
+            PORTS|PORT|IPT_THRESHOLD|IPT_BURST|XDP_THRESHOLD|XRAY_FLOOD_CAP|XRAY_SMTP_CAP|IFACE|GEOBLOCK_COUNTRIES|CONNLIMIT|SCANNER_LISTS|DROP_LOG) ;;
             *) continue ;;
         esac
         val="${val%\"}"; val="${val#\"}"
-        printf -v "$key" '%s' "$val"
+        if [[ "$key" == "PORTS" ]]; then
+            has_ports=1; raw_ports="$val"
+        elif [[ "$key" == "PORT" ]]; then
+            has_port=1; raw_port="$val"
+        else
+            printf -v "$key" '%s' "$val"
+        fi
     done < "$CONFIG_FILE"
+
+    local norm=""
+    if (( has_ports == 1 )); then
+        norm="$(normalize_ports "$raw_ports")"
+    fi
+    if [[ -z "$norm" ]] && (( has_port == 1 )); then
+        norm="$(normalize_ports "$raw_port")"
+    fi
+    PORTS="${norm:-443}"
+    PORT="${PORTS%%,*}"
 }
 
 save_conf() {
+    local norm
+    norm="$(normalize_ports "$PORTS")"
+    PORTS="${norm:-443}"
+    PORT="${PORTS%%,*}"
     mkdir -p "$CONFIG_DIR"; chmod 700 "$CONFIG_DIR"
     cat > "$CONFIG_FILE" <<EOF
+PORTS="$PORTS"
 PORT="$PORT"
 IPT_THRESHOLD="$IPT_THRESHOLD"
 IPT_BURST="$IPT_BURST"
@@ -314,14 +444,14 @@ sync_whitelist_xdp() {
         if (( rc == 0 )); then
             return 0
         elif (( rc == 2 )); then
-            warn "XDP загружен без карты whitelist (старая сборка) — пересобери XDP в разделе 3!"
+            warn "XDP загружен без карты whitelist (старая сборка) — пересобери XDP в разделе 3 → 2!"
             return 2
         else
             warn "XDP: не удалось обновить карту wl_v4"
             return 1
         fi
     else
-        warn "XDP активен, но собран старой версией без поддержки whitelist — переустанови/пересобери в разделе 3!"
+        warn "XDP активен, но собран старой версией без поддержки whitelist — переустанови/пересобери в разделе 3 → 2!"
         return 2
     fi
 }
@@ -385,6 +515,189 @@ sync_whitelist_all() {
         if sync_whitelist_xdp; then
             [[ "$verbose" == "1" ]] && ok "XDP SYN-guard (eBPF): карта wl_v4 обновлена на лету"
         fi
+    fi
+}
+
+# ============================ ОБЩИЙ СПИСОК ПОРТОВ ============================
+write_ports_helper() {
+    mkdir -p "$CONFIG_DIR"; chmod 700 "$CONFIG_DIR"
+    cat > "$PORTS_HELPER" <<'PH_EOF'
+#!/usr/bin/env bash
+# Управление TCP-переходами iptables по общему списку PORTS из /opt/xray-defense/menu.conf
+set -uo pipefail
+CONF="/opt/xray-defense/menu.conf"
+
+get_conf() { grep -E "^$1=" "$CONF" 2>/dev/null | head -1 | cut -d= -f2- | tr -d "\"'"; }
+
+read_ports() {
+    local raw norm
+    raw="$(get_conf PORTS)"
+    [[ -z "$raw" ]] && raw="$(get_conf PORT)"
+    norm="$(printf '%s\n' "$raw" | awk '{
+        gsub(/[, \t\r]+/, "\n")
+        n = split($0, a, "\n")
+        for (i = 1; i <= n; i++) {
+            if (a[i] ~ /^[0-9]+$/) {
+                p = a[i] + 0
+                if (p >= 1 && p <= 65535 && !(p in seen)) {
+                    seen[p] = 1
+                    out = (out == "" ? p : out "," p)
+                }
+            }
+        }
+    } END { print out }')"
+    echo "${norm:-443}"
+}
+
+flush_jumps() {
+    local chain="$1" line
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        printf '%s\n' "$line" | xargs -r iptables -t filter 2>/dev/null || true
+    done < <(iptables -t filter -S INPUT 2>/dev/null | awk -v c="$chain" '
+        $1 == "-A" {
+            for (i = 2; i < NF; i++) {
+                if ($i == "-j" && $(i+1) == c) {
+                    sub(/^-A /, "-D ")
+                    print
+                    break
+                }
+            }
+        }
+    ')
+}
+
+insert_jumps() {
+    local mode="$1" chain="$2" is_syn="${3:-}"
+    local ports_csv p csv i=0
+    local -a plist=() chunk=() syn_arg=()
+    [[ "$is_syn" == "syn" ]] && syn_arg=(--syn)
+    ports_csv="$(read_ports)"
+    IFS=',' read -ra plist <<< "$ports_csv"
+    (( ${#plist[@]} == 0 )) && return 0
+
+    if (( ${#plist[@]} == 1 )); then
+        p="${plist[0]}"
+        if [[ "$mode" == "ensure" ]]; then
+            iptables -C INPUT -p tcp ${syn_arg[@]+"${syn_arg[@]}"} --dport "$p" -j "$chain" 2>/dev/null \
+              || iptables -I INPUT 1 -p tcp ${syn_arg[@]+"${syn_arg[@]}"} --dport "$p" -j "$chain"
+        else
+            iptables -I INPUT 1 -p tcp ${syn_arg[@]+"${syn_arg[@]}"} --dport "$p" -j "$chain"
+        fi
+        return 0
+    fi
+
+    while (( i < ${#plist[@]} )); do
+        chunk=("${plist[@]:i:15}")
+        csv="$(IFS=','; echo "${chunk[*]}")"
+        if [[ "$mode" == "ensure" ]]; then
+            if ! iptables -C INPUT -p tcp ${syn_arg[@]+"${syn_arg[@]}"} -m multiport --dports "$csv" -j "$chain" 2>/dev/null; then
+                if ! iptables -I INPUT 1 -p tcp ${syn_arg[@]+"${syn_arg[@]}"} -m multiport --dports "$csv" -j "$chain" 2>/dev/null; then
+                    for p in "${chunk[@]}"; do
+                        iptables -C INPUT -p tcp ${syn_arg[@]+"${syn_arg[@]}"} --dport "$p" -j "$chain" 2>/dev/null \
+                          || iptables -I INPUT 1 -p tcp ${syn_arg[@]+"${syn_arg[@]}"} --dport "$p" -j "$chain"
+                    done
+                fi
+            fi
+        else
+            if ! iptables -I INPUT 1 -p tcp ${syn_arg[@]+"${syn_arg[@]}"} -m multiport --dports "$csv" -j "$chain" 2>/dev/null; then
+                for p in "${chunk[@]}"; do
+                    iptables -I INPUT 1 -p tcp ${syn_arg[@]+"${syn_arg[@]}"} --dport "$p" -j "$chain"
+                done
+            fi
+        fi
+        (( i += 15 ))
+    done
+}
+
+case "${1:-}" in
+    read)
+        read_ports ;;
+    flush|apply|ensure)
+        command -v iptables >/dev/null 2>&1 || exit 0
+        [[ -n "${2:-}" ]] || { echo "Usage: $0 $1 CHAIN [syn]" >&2; exit 1; }
+        exec 8>/run/xray-defense-ports.lock
+        flock -w 10 8 || true
+        case "$1" in
+            flush)  flush_jumps "$2" ;;
+            apply)  flush_jumps "$2"; insert_jumps apply "$2" "${3:-}" ;;
+            ensure) insert_jumps ensure "$2" "${3:-}" ;;
+        esac ;;
+    *)
+        echo "Usage: $0 {read|flush|apply|ensure} [CHAIN] [syn]" >&2
+        exit 1 ;;
+esac
+PH_EOF
+    chmod 700 "$PORTS_HELPER"
+}
+
+init_ports() {
+    mkdir -p "$CONFIG_DIR"; chmod 700 "$CONFIG_DIR"
+    write_ports_helper
+}
+
+sync_ports_xdp() {
+    [[ "$(xdp_mode)" == "off" ]] && return 0
+    if [[ -x "$XDP_DIR/xdp_ports_sync" ]]; then
+        local rc=0
+        "$XDP_DIR/xdp_ports_sync" "$PORTS" || rc=$?
+        if (( rc == 0 )); then
+            return 0
+        elif (( rc == 2 )); then
+            warn "XDP загружен без карты target_ports (старая сборка) — пересобери XDP в разделе 3 → 2!"
+            return 2
+        else
+            warn "XDP: не удалось обновить карту target_ports"
+            return 1
+        fi
+    else
+        warn "XDP активен, но собран старой версией без поддержки нескольких портов — пересобери XDP в разделе 3 → 2!"
+        return 2
+    fi
+}
+
+# Синхронизирует PORTS со всеми активными L3/L4-модулями ($2 — опциональный модуль для пропуска)
+sync_ports_all() {
+    local verbose="${1:-1}" skip="${2:-}" synced=0
+    write_ports_helper
+
+    if [[ "$skip" != "ipt" ]] && ipt_active; then
+        write_ipt_files
+        "$IPT_DIR/syn-guard-init.sh"
+        [[ "$verbose" == "1" ]] && ok "iptables SYN-guard: порты $PORTS применены"
+        ((synced++))
+    fi
+
+    if [[ "$skip" != "connlimit" ]] && connlimit_active; then
+        write_connlimit_files
+        "$CONNLIMIT_DIR/connlimit.sh" apply
+        [[ "$verbose" == "1" ]] && ok "conntrack-лимит: порты $PORTS применены"
+        ((synced++))
+    fi
+
+    if [[ "$skip" != "geoip" ]] && geoip_l3_active; then
+        write_geoip_files
+        "$GEOIP_DIR/geoip-l3.sh" apply
+        [[ "$verbose" == "1" ]] && ok "GeoIP L3: порты $PORTS применены"
+        ((synced++))
+    fi
+
+    if [[ "$skip" != "scanner" ]] && scanner_active; then
+        write_scanner_files
+        "$SCANNER_DIR/scanner-guard.sh" apply
+        [[ "$verbose" == "1" ]] && ok "Antiscanner: порты $PORTS применены"
+        ((synced++))
+    fi
+
+    if [[ "$skip" != "xdp" && "$(xdp_mode)" != "off" ]]; then
+        if sync_ports_xdp; then
+            [[ "$verbose" == "1" ]] && ok "XDP SYN-guard (eBPF): карта target_ports обновлена на лету ($PORTS)"
+            ((synced++))
+        fi
+    fi
+
+    if [[ "$verbose" == "1" && -z "$skip" && "$synced" == "0" ]]; then
+        warn "Список портов сохранён ($PORTS). Активных L3/L4-модулей нет — применится при установке."
     fi
 }
 
@@ -532,15 +845,40 @@ uninstall_xray() {
 write_ipt_files() {
     mkdir -p "$IPT_DIR"; chmod 700 "$IPT_DIR"
     write_whitelist_helper
+    write_ports_helper
 
-    # INIT: один раз создаёт чистую цепочку с whitelist RETURN + DROP
+    # WATCH: идемпотентно и БЕЗ флуша — не сбрасывает состояние hashlimit
+    cat > "$IPT_DIR/syn-guard-watch.sh" <<EOF
+#!/usr/bin/env bash
+set -uo pipefail
+RATE=$IPT_THRESHOLD
+BURST=$IPT_BURST
+WL_HELPER="$WL_HELPER"
+PORTS_HELPER="$PORTS_HELPER"
+
+iptables -N SYN_GUARD 2>/dev/null || true
+if command -v ipset >/dev/null 2>&1 && [[ -x "\$WL_HELPER" ]]; then
+    ipset list -n xray_whitelist >/dev/null 2>&1 || "\$WL_HELPER"
+    iptables -C SYN_GUARD -m set --match-set xray_whitelist src -j RETURN 2>/dev/null \\
+      || iptables -I SYN_GUARD 1 -m set --match-set xray_whitelist src -j RETURN
+fi
+iptables -C SYN_GUARD -m hashlimit --hashlimit-name synflood \\
+  --hashlimit-mode srcip --hashlimit-above \${RATE}/sec --hashlimit-burst \${BURST} -j DROP 2>/dev/null \\
+  || iptables -A SYN_GUARD -m hashlimit --hashlimit-name synflood \\
+       --hashlimit-mode srcip --hashlimit-above \${RATE}/sec --hashlimit-burst \${BURST} -j DROP
+[[ -x "\$PORTS_HELPER" ]] && "\$PORTS_HELPER" ensure SYN_GUARD syn
+EOF
+    chmod +x "$IPT_DIR/syn-guard-watch.sh"
+
+    # INIT: один раз создаёт чистую цепочку с whitelist RETURN + DROP и обновляет переходы по PORTS
     cat > "$IPT_DIR/syn-guard-init.sh" <<EOF
 #!/usr/bin/env bash
-PORT=$PORT
+set -uo pipefail
 RATE=$IPT_THRESHOLD
 BURST=$IPT_BURST
 WL_FILE="$WHITELIST_FILE"
 WL_HELPER="$WL_HELPER"
+PORTS_HELPER="$PORTS_HELPER"
 
 iptables -N SYN_GUARD 2>/dev/null || true
 iptables -F SYN_GUARD
@@ -556,33 +894,9 @@ elif [[ -f "\$WL_FILE" ]]; then
 fi
 iptables -A SYN_GUARD -m hashlimit --hashlimit-name synflood \\
   --hashlimit-mode srcip --hashlimit-above \${RATE}/sec --hashlimit-burst \${BURST} -j DROP
-iptables -C INPUT -p tcp --dport \${PORT} --syn -j SYN_GUARD 2>/dev/null \\
-  || iptables -I INPUT 1 -p tcp --dport \${PORT} --syn -j SYN_GUARD
+[[ -x "\$PORTS_HELPER" ]] && "\$PORTS_HELPER" apply SYN_GUARD syn
 EOF
     chmod +x "$IPT_DIR/syn-guard-init.sh"
-
-    # WATCH: идемпотентно и БЕЗ флуша — не сбрасывает состояние hashlimit
-    cat > "$IPT_DIR/syn-guard-watch.sh" <<EOF
-#!/usr/bin/env bash
-PORT=$PORT
-RATE=$IPT_THRESHOLD
-BURST=$IPT_BURST
-WL_HELPER="$WL_HELPER"
-
-iptables -N SYN_GUARD 2>/dev/null || true
-if command -v ipset >/dev/null 2>&1 && [[ -x "\$WL_HELPER" ]]; then
-    ipset list -n xray_whitelist >/dev/null 2>&1 || "\$WL_HELPER"
-    iptables -C SYN_GUARD -m set --match-set xray_whitelist src -j RETURN 2>/dev/null \\
-      || iptables -I SYN_GUARD 1 -m set --match-set xray_whitelist src -j RETURN
-fi
-iptables -C SYN_GUARD -m hashlimit --hashlimit-name synflood \\
-  --hashlimit-mode srcip --hashlimit-above \${RATE}/sec --hashlimit-burst \${BURST} -j DROP 2>/dev/null \\
-  || iptables -A SYN_GUARD -m hashlimit --hashlimit-name synflood \\
-       --hashlimit-mode srcip --hashlimit-above \${RATE}/sec --hashlimit-burst \${BURST} -j DROP
-iptables -C INPUT -p tcp --dport \${PORT} --syn -j SYN_GUARD 2>/dev/null \\
-  || iptables -I INPUT 1 -p tcp --dport \${PORT} --syn -j SYN_GUARD
-EOF
-    chmod +x "$IPT_DIR/syn-guard-watch.sh"
 
     cat > /etc/systemd/system/syn-guard.service <<EOF
 [Unit]
@@ -616,8 +930,10 @@ EOF
 }
 
 install_ipt() {
+    local old_ports="$PORTS"
     echo -e "${C}Установка iptables SYN-guard${N}"
-    read_num "VLESS-порт" "$PORT" 65535; PORT="$NUM"
+    read_ports_prompt "защищаемые TCP-порты (через запятую)" "$PORTS" || true
+    PORTS="$PORTS_RES"
     read_num "лимит SYN/сек на IP" "$IPT_THRESHOLD"; IPT_THRESHOLD="$NUM"
     save_conf
     ensure_syncookies
@@ -626,7 +942,12 @@ install_ipt() {
     systemctl enable --now syn-guard.service >/dev/null 2>&1
     systemctl enable --now syn-guard-watch.timer >/dev/null 2>&1
     "$IPT_DIR/syn-guard-init.sh"
-    ok "SYN-guard активен на порту $PORT (лимит $IPT_THRESHOLD/сек, общий whitelist подключён)"
+    ok "SYN-guard активен на портах $PORTS (лимит $IPT_THRESHOLD/сек, общий whitelist подключён)"
+    if [[ "$PORTS" != "$old_ports" ]]; then
+        echo
+        echo "Синхронизирую новый список портов ($PORTS) с остальными активными модулями..."
+        sync_ports_all 1 ipt
+    fi
     pause
 }
 
@@ -642,9 +963,7 @@ change_ipt_threshold() {
 uninstall_ipt() {
     confirm "Удалить iptables SYN-guard?" || { pause; return; }
     systemctl disable --now syn-guard.service syn-guard-watch.timer >/dev/null 2>&1
-    iptables -D INPUT -p tcp --dport "$PORT" --syn -j SYN_GUARD 2>/dev/null
-    iptables -F SYN_GUARD 2>/dev/null
-    iptables -X SYN_GUARD 2>/dev/null
+    remove_ipt_chain SYN_GUARD
     rm -f /etc/systemd/system/syn-guard*.service /etc/systemd/system/syn-guard-watch.timer
     systemctl daemon-reload
     ok "SYN-guard удалён"; pause
@@ -685,8 +1004,10 @@ check_nic() {
 
 write_xdp_files() {
     mkdir -p "$XDP_DIR"; chmod 700 "$XDP_DIR"
+    write_ports_helper
     cat > "$XDP_DIR/xdp_synguard.c" <<'XDP_C_EOF'
-// xdp_synguard.c — per-source-IP TCP SYN rate limiter at the XDP layer with LPM whitelist.
+// xdp_synguard.c — per-source-IP TCP SYN rate limiter at the XDP layer
+// with dynamic target_ports hash map and LPM IPv4 whitelist.
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/ip.h>
@@ -695,7 +1016,6 @@ write_xdp_files() {
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
 
-#define TARGET_PORT __PORT__
 #define THRESHOLD   __THRESH__
 #define WINDOW_NS   1000000000ULL
 
@@ -705,6 +1025,13 @@ struct lpm_v4_key {
     __u32 prefixlen;
     __u32 addr;
 };
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, __u16);
+    __type(value, __u8);
+    __uint(max_entries, 256);
+} target_ports SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_LPM_TRIE);
@@ -740,8 +1067,12 @@ int synguard(struct xdp_md *ctx)
 
     struct tcphdr *tcp = (void *)ip + ihl;
     if ((void *)(tcp + 1) > data_end) return XDP_PASS;
-    if (tcp->dest != bpf_htons(TARGET_PORT)) return XDP_PASS;
     if (!tcp->syn || tcp->ack) return XDP_PASS;
+
+    // Проверяем порт назначения по динамической карте target_ports (host byte order)
+    __u16 dport = bpf_ntohs(tcp->dest);
+    if (!bpf_map_lookup_elem(&target_ports, &dport))
+        return XDP_PASS;
 
     __u32 saddr = ip->saddr;
 
@@ -767,7 +1098,7 @@ int synguard(struct xdp_md *ctx)
 char _license[] SEC("license") = "GPL";
 XDP_C_EOF
 
-    sed -i "s/__PORT__/$PORT/; s/__THRESH__/$XDP_THRESHOLD/" "$XDP_DIR/xdp_synguard.c"
+    sed -i "s/__THRESH__/$XDP_THRESHOLD/" "$XDP_DIR/xdp_synguard.c"
 
     cat > "$XDP_DIR/xdp_wl_sync.c" <<'XDP_WL_C_EOF'
 // xdp_wl_sync.c — sync IPv4 IPs/CIDRs from whitelist.txt into active XDP map "wl_v4".
@@ -915,13 +1246,135 @@ int main(int argc, char **argv) {
 }
 XDP_WL_C_EOF
 
+    cat > "$XDP_DIR/xdp_ports_sync.c" <<'XDP_PORTS_C_EOF'
+// xdp_ports_sync.c — sync TCP ports CSV into active XDP map "target_ports".
+// Exit codes: 0 = synced, 2 = map target_ports not found, 1 = error.
+#include <bpf/bpf.h>
+#include <ctype.h>
+#include <errno.h>
+#include <linux/bpf.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+struct port_list {
+    uint16_t *items;
+    size_t count;
+    size_t cap;
+};
+
+static int add_port(struct port_list *list, uint16_t port) {
+    for (size_t i = 0; i < list->count; i++) {
+        if (list->items[i] == port) return 0;
+    }
+    if (list->count == list->cap) {
+        size_t ncap = list->cap ? list->cap * 2 : 16;
+        uint16_t *ni = realloc(list->items, ncap * sizeof(*ni));
+        if (!ni) return -1;
+        list->items = ni;
+        list->cap = ncap;
+    }
+    list->items[list->count++] = port;
+    return 0;
+}
+
+static int contains_port(const struct port_list *list, uint16_t port) {
+    for (size_t i = 0; i < list->count; i++) {
+        if (list->items[i] == port) return 1;
+    }
+    return 0;
+}
+
+static int parse_ports_str(const char *s, struct port_list *list) {
+    const char *p = s;
+    while (*p) {
+        while (*p && (*p == ',' || isspace((unsigned char)*p) || *p == '"' || *p == '\'')) p++;
+        if (!*p) break;
+        char *ep = NULL;
+        errno = 0;
+        unsigned long v = strtoul(p, &ep, 10);
+        if (ep == p) {
+            while (*p && *p != ',' && !isspace((unsigned char)*p)) p++;
+            continue;
+        }
+        if (errno == 0 && v >= 1 && v <= 65535 &&
+            (*ep == '\0' || *ep == ',' || isspace((unsigned char)*ep) || *ep == '"' || *ep == '\'')) {
+            if (add_port(list, (uint16_t)v) != 0) return -1;
+        }
+        p = ep;
+        while (*p && *p != ',' && !isspace((unsigned char)*p)) p++;
+    }
+    return 0;
+}
+
+static int sync_map_fd(int fd, const struct port_list *desired) {
+    uint8_t val = 1;
+    for (size_t i = 0; i < desired->count; i++) {
+        if (bpf_map_update_elem(fd, &desired->items[i], &val, BPF_ANY) != 0)
+            return -1;
+    }
+
+    struct port_list stale = {0};
+    uint16_t cur = 0, next = 0;
+    uint16_t *prev = NULL;
+    while (bpf_map_get_next_key(fd, prev, &next) == 0) {
+        if (!contains_port(desired, next)) {
+            if (add_port(&stale, next) != 0) {
+                free(stale.items);
+                return -1;
+            }
+        }
+        cur = next;
+        prev = &cur;
+    }
+    for (size_t i = 0; i < stale.count; i++) {
+        bpf_map_delete_elem(fd, &stale.items[i]);
+    }
+    free(stale.items);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *csv = (argc > 1) ? argv[1] : "443";
+    struct port_list desired = {0};
+    if (parse_ports_str(csv, &desired) != 0) {
+        fprintf(stderr, "xdp_ports_sync: memory allocation failed\n");
+        free(desired.items);
+        return 1;
+    }
+
+    uint32_t id = 0;
+    int found = 0;
+    int err = 0;
+    while (bpf_map_get_next_id(id, &id) == 0) {
+        int fd = bpf_map_get_fd_by_id(id);
+        if (fd < 0) continue;
+        struct bpf_map_info info;
+        uint32_t len = sizeof(info);
+        memset(&info, 0, sizeof(info));
+        if (bpf_obj_get_info_by_fd(fd, &info, &len) == 0) {
+            if (strcmp(info.name, "target_ports") == 0) {
+                found++;
+                if (sync_map_fd(fd, &desired) != 0) err = 1;
+            }
+        }
+        close(fd);
+    }
+    free(desired.items);
+    if (!found) return 2;
+    return err ? 1 : 0;
+}
+XDP_PORTS_C_EOF
+
     cat > "$XDP_DIR/Makefile" <<'MK_EOF'
 CLANG    ?= clang
 CC       ?= gcc
 ARCH     := $(shell uname -m)
 INCLUDES := -I/usr/include/$(ARCH)-linux-gnu
 
-all: xdp_synguard.o xdp_wl_sync
+all: xdp_synguard.o xdp_wl_sync xdp_ports_sync
 
 xdp_synguard.o: xdp_synguard.c
 	$(CLANG) -O2 -g -Wall -target bpf $(INCLUDES) -c $< -o $@
@@ -929,8 +1382,11 @@ xdp_synguard.o: xdp_synguard.c
 xdp_wl_sync: xdp_wl_sync.c
 	$(CC) -O2 -Wall $< -o $@ -lbpf
 
+xdp_ports_sync: xdp_ports_sync.c
+	$(CC) -O2 -Wall $< -o $@ -lbpf
+
 clean:
-	rm -f xdp_synguard.o xdp_wl_sync
+	rm -f xdp_synguard.o xdp_wl_sync xdp_ports_sync
 .PHONY: all clean
 MK_EOF
 
@@ -940,20 +1396,29 @@ set -uo pipefail
 IFACE="\${IFACE:-$IFACE}"
 OBJ="$XDP_DIR/xdp_synguard.o"
 WLSYNC="$XDP_DIR/xdp_wl_sync"
+PORTSYNC="$XDP_DIR/xdp_ports_sync"
 WLFILE="$WHITELIST_FILE"
+PORTS_HELPER="$PORTS_HELPER"
 detach(){ ip link set dev "\$IFACE" xdpdrv off 2>/dev/null||true
           ip link set dev "\$IFACE" xdpgeneric off 2>/dev/null||true
           ip link set dev "\$IFACE" xdp off 2>/dev/null||true; }
-sync_wl(){ [[ -x "\$WLSYNC" ]] && "\$WLSYNC" "\$WLFILE" >/dev/null 2>&1 || true; }
+read_ports(){
+  if [[ -x "\$PORTS_HELPER" ]]; then "\$PORTS_HELPER" read
+  else echo "443"; fi
+}
+sync_maps(){
+  [[ -x "\$WLSYNC" ]] && "\$WLSYNC" "\$WLFILE" >/dev/null 2>&1 || true
+  [[ -x "\$PORTSYNC" ]] && "\$PORTSYNC" "\$(read_ports)" >/dev/null 2>&1 || true
+}
 case "\${1:-load}" in
   load)
     [[ -f "\$OBJ" ]] || { echo "OBJ нет, сделай make" >&2; exit 1; }
     detach
     if ip link set dev "\$IFACE" xdpdrv obj "\$OBJ" sec xdp 2>/dev/null; then
-        sync_wl
+        sync_maps
         echo "NATIVE"
     elif ip link set dev "\$IFACE" xdpgeneric obj "\$OBJ" sec xdp; then
-        sync_wl
+        sync_maps
         echo "GENERIC"
     else echo "FAIL" >&2; exit 1; fi ;;
   off) detach; echo "OFF" ;;
@@ -978,6 +1443,7 @@ EOF
 }
 
 install_xdp() {
+    local old_ports="$PORTS"
     echo -e "${C}Установка XDP/eBPF SYN-guard${N}"
     if ! command -v clang >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1 || ! command -v gcc >/dev/null 2>&1; then
         warn "нет тулчейна (clang/gcc/make)."
@@ -986,26 +1452,31 @@ install_xdp() {
                 || { die "не удалось установить тулчейн"; pause; return; }
         else pause; return; fi
     fi
-    read_num "VLESS-порт" "$PORT" 65535; PORT="$NUM"
+    read_ports_prompt "защищаемые TCP-порты (через запятую)" "$PORTS" || true
+    PORTS="$PORTS_RES"
     read_num "лимит SYN/сек на IP" "$XDP_THRESHOLD"; XDP_THRESHOLD="$NUM"
     save_conf
+    if [[ "$PORTS" != "$old_ports" ]]; then
+        echo "Синхронизирую новый список портов ($PORTS) с остальными активными модулями..."
+        sync_ports_all 1 xdp
+    fi
     ensure_syncookies
 
     write_xdp_files
     echo "Сборка..."
-    if ! ( cd "$XDP_DIR" && make ) ; then
+    if ! ( cd "$XDP_DIR" && make -B ) ; then
         die "сборка не удалась (см. вывод выше)"; pause; return
     fi
-    ok "собрано: $XDP_DIR/xdp_synguard.o + xdp_wl_sync"
+    ok "собрано: $XDP_DIR/xdp_synguard.o + xdp_wl_sync + xdp_ports_sync"
 
     warn "ВНИМАНИЕ: на virtio возможен сабсекундный обрыв сети. Держи консоль хостера наготове!"
-    confirm "Загружаю XDP на $IFACE?" || { pause; return; }
+    confirm "Загружаю XDP на $IFACE (порты: $PORTS)?" || { pause; return; }
 
     local mode
     mode="$( IFACE="$IFACE" "$XDP_DIR/synguard-xdp.sh" load )"
     echo
     if [[ "$mode" == "NATIVE" ]]; then
-        ok "Загружено в NATIVE режиме — реальный line-rate дроп (общий whitelist синхронизирован)."
+        ok "Загружено в NATIVE режиме — реальный line-rate дроп (порты: $PORTS, whitelist синхронизирован)."
         if confirm "Включить автозагрузку при старте системы?"; then
             systemctl daemon-reload; systemctl enable synguard-xdp.service >/dev/null 2>&1
             ok "автозагрузка включена"
@@ -1030,9 +1501,9 @@ change_xdp_threshold() {
     save_conf
     write_xdp_files
     echo "Пересборка..."
-    if ( cd "$XDP_DIR" && make ); then
+    if ( cd "$XDP_DIR" && make -B ); then
         IFACE="$IFACE" "$XDP_DIR/synguard-xdp.sh" load
-        ok "XDP перезагружен с лимитом $XDP_THRESHOLD/сек (общий whitelist синхронизирован)"
+        ok "XDP перезагружен с лимитом $XDP_THRESHOLD/сек (порты: $PORTS, whitelist синхронизирован)"
     else die "сборка не удалась"; fi
     pause
 }
@@ -1120,12 +1591,14 @@ connlimit_blocked() {
 write_connlimit_files() {
     mkdir -p "$CONNLIMIT_DIR"; chmod 700 "$CONNLIMIT_DIR"
     write_whitelist_helper
+    write_ports_helper
     cat > "$CONNLIMIT_DIR/connlimit.sh" <<EOF
 #!/usr/bin/env bash
-PORT=$PORT
+set -uo pipefail
 LIMIT=$CONNLIMIT
 WL_FILE="$WHITELIST_FILE"
 WL_HELPER="$WL_HELPER"
+PORTS_HELPER="$PORTS_HELPER"
 case "\${1:-apply}" in
   apply)
     iptables -N CONNLIMIT_GUARD 2>/dev/null || true
@@ -1141,12 +1614,11 @@ case "\${1:-apply}" in
             done
     fi
     iptables -A CONNLIMIT_GUARD -p tcp -m connlimit --connlimit-above \${LIMIT} --connlimit-mask 32 -j REJECT --reject-with tcp-reset
-    iptables -C INPUT -p tcp --dport \${PORT} --syn -j CONNLIMIT_GUARD 2>/dev/null \\
-      || iptables -I INPUT 1 -p tcp --dport \${PORT} --syn -j CONNLIMIT_GUARD ;;
+    [[ -x "\$PORTS_HELPER" ]] && "\$PORTS_HELPER" apply CONNLIMIT_GUARD syn ;;
   off)
-    iptables -D INPUT -p tcp --dport \${PORT} --syn -j CONNLIMIT_GUARD 2>/dev/null
-    iptables -F CONNLIMIT_GUARD 2>/dev/null
-    iptables -X CONNLIMIT_GUARD 2>/dev/null ;;
+    [[ -x "\$PORTS_HELPER" ]] && "\$PORTS_HELPER" flush CONNLIMIT_GUARD
+    iptables -F CONNLIMIT_GUARD 2>/dev/null || true
+    iptables -X CONNLIMIT_GUARD 2>/dev/null || true ;;
 esac
 EOF
     chmod +x "$CONNLIMIT_DIR/connlimit.sh"
@@ -1166,17 +1638,24 @@ EOF
 }
 
 install_connlimit() {
+    local old_ports="$PORTS"
     echo -e "${C}conntrack-лимит одновременных соединений с одного IP${N}"
     warn "ОСТОРОЖНО: это L4-лимит ОДНОВРЕМЕННЫХ соединений. Тяжёлый юзер"
     warn "(торрент, много вкладок) держит десятки-сотни коннектов — ставь порог ВЫСОКО."
     read_num "макс одновременных соединений с IP" "$CONNLIMIT"; CONNLIMIT="$NUM"
-    read_num "VLESS-порт" "$PORT" 65535; PORT="$NUM"
+    read_ports_prompt "защищаемые TCP-порты (через запятую)" "$PORTS" || true
+    PORTS="$PORTS_RES"
     save_conf
     write_connlimit_files
     systemctl daemon-reload
     systemctl enable --now connlimit.service >/dev/null 2>&1
-    "$CONNLIMIT_DIR/connlimit.sh"
-    ok "лимит $CONNLIMIT одновременных соединений с IP на порт $PORT (общий whitelist подключён)"
+    "$CONNLIMIT_DIR/connlimit.sh" apply
+    ok "лимит $CONNLIMIT одновременных соединений с IP на портах $PORTS (общий whitelist подключён)"
+    if [[ "$PORTS" != "$old_ports" ]]; then
+        echo
+        echo "Синхронизирую новый список портов ($PORTS) с остальными активными модулями..."
+        sync_ports_all 1 connlimit
+    fi
     warn "Понаблюдай счётчик пару дней — если режет живых, подними порог."
     pause
 }
@@ -1185,7 +1664,7 @@ change_connlimit() {
     read_num "новый лимит одновременных соединений с IP" "$CONNLIMIT"; CONNLIMIT="$NUM"
     save_conf
     write_connlimit_files
-    "$CONNLIMIT_DIR/connlimit.sh"
+    "$CONNLIMIT_DIR/connlimit.sh" apply
     ok "лимит обновлён: $CONNLIMIT"; pause
 }
 
@@ -1193,6 +1672,7 @@ uninstall_connlimit() {
     confirm "Удалить conntrack-лимит?" || { pause; return; }
     systemctl disable --now connlimit.service >/dev/null 2>&1
     [[ -x "$CONNLIMIT_DIR/connlimit.sh" ]] && "$CONNLIMIT_DIR/connlimit.sh" off
+    remove_ipt_chain CONNLIMIT_GUARD
     rm -f /etc/systemd/system/connlimit.service "$CONNLIMIT_DIR/connlimit.sh"
     systemctl daemon-reload
     ok "conntrack-лимит удалён"; pause
@@ -1203,12 +1683,12 @@ menu_connlimit() {
         clear
         echo -e "${B}═══ conntrack-лимит на IP (L4) ═══${N}"
         if connlimit_active; then
-            echo -e "Статус: ${G}активен${N}  порт ${C}$PORT${N}  лимит ${C}$CONNLIMIT${N} одновр. соединений"
+            echo -e "Статус: ${G}активен${N}  порты ${C}$PORTS${N}  лимит ${C}$CONNLIMIT${N} одновр. соединений"
             echo -e "Отклонено пакетов (накопительно): ${C}$(connlimit_blocked)${N}"
         else
-            echo -e "Статус: ${R}не активен${N}"
+            echo -e "Статус: ${R}не активен${N}  порты (по умолчанию): ${C}$PORTS${N}"
         fi
-        echo -e "${G}Общий белый список (п. 10) пропускается без ограничений.${N}"
+        echo -e "${G}Общий белый список (п. 10) пропускается. Порты меняются в п. 11.${N}"
         echo
         echo "  1) Установить"
         echo "  2) Изменить лимит"
@@ -1219,7 +1699,11 @@ menu_connlimit() {
         case "$c" in
             1) install_connlimit ;;
             2) change_connlimit ;;
-            3) iptables -L CONNLIMIT_GUARD -n -v 2>/dev/null || echo "цепочка не создана"; pause ;;
+            3) iptables -L CONNLIMIT_GUARD -n -v 2>/dev/null || echo "цепочка не создана"
+               echo
+               echo "Переходы в INPUT:"
+               iptables -S INPUT 2>/dev/null | grep -i CONNLIMIT_GUARD || echo "  нет"
+               pause ;;
             4) uninstall_connlimit ;;
             0) return ;;
         esac
@@ -1321,16 +1805,17 @@ ensure_ipset() {
 write_geoip_files() {
     mkdir -p "$GEOIP_DIR/zones"; chmod 700 "$GEOIP_DIR"
     write_whitelist_helper
+    write_ports_helper
     cat > "$GEOIP_DIR/geoip-l3.sh" <<'GEOIP_EOF'
 #!/usr/bin/env bash
 # L3 GeoIP блок: ipset (диапазоны стран) + iptables DROP до сетевого стека.
-# Общий белый список: ipset xray_whitelist (из /opt/xray-defense/whitelist.txt).
+# Общий белый список: ipset xray_whitelist. Порты: PORTS из /opt/xray-defense/menu.conf.
 set -uo pipefail
 CONF="/opt/xray-defense/menu.conf"
 WL_HELPER="/opt/xray-defense/whitelist-ipset.sh"
+PORTS_HELPER="/opt/xray-defense/ports-iptables.sh"
 CACHE="/opt/xray-defense/geoip-l3/zones"
 get_conf() { grep -E "^$1=" "$CONF" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"'; }
-PORT="$(get_conf PORT)"; PORT="${PORT:-443}"
 COUNTRIES="$(get_conf GEOBLOCK_COUNTRIES)"
 DROP_LOG="$(get_conf DROP_LOG)"; DROP_LOG="${DROP_LOG:-0}"
 mkdir -p "$CACHE"
@@ -1361,8 +1846,7 @@ apply_rules() {
     iptables -F GEO_BLOCK
     iptables -A GEO_BLOCK -m set --match-set xray_whitelist src -j RETURN
     iptables -A GEO_BLOCK -m set --match-set geo_block src -j "$tgt"
-    iptables -C INPUT -p tcp --dport "$PORT" -j GEO_BLOCK 2>/dev/null \
-      || iptables -I INPUT 1 -p tcp --dport "$PORT" -j GEO_BLOCK
+    [[ -x "$PORTS_HELPER" ]] && "$PORTS_HELPER" apply GEO_BLOCK
     ipset destroy geo_allow 2>/dev/null || true
 }
 
@@ -1384,11 +1868,11 @@ case "${1:-apply}" in
   apply)
     build_sets; apply_rules ;;
   off)
-    iptables -D INPUT -p tcp --dport "$PORT" -j GEO_BLOCK 2>/dev/null
-    iptables -F GEO_BLOCK 2>/dev/null
-    iptables -X GEO_BLOCK 2>/dev/null
-    ipset destroy geo_block 2>/dev/null
-    ipset destroy geo_allow 2>/dev/null
+    [[ -x "$PORTS_HELPER" ]] && "$PORTS_HELPER" flush GEO_BLOCK
+    iptables -F GEO_BLOCK 2>/dev/null || true
+    iptables -X GEO_BLOCK 2>/dev/null || true
+    ipset destroy geo_block 2>/dev/null || true
+    ipset destroy geo_allow 2>/dev/null || true
     echo "L3 гео-фильтр снят" ;;
 esac
 GEOIP_EOF
@@ -1429,7 +1913,7 @@ apply_geoblock() {
             systemctl enable geoip-l3.service >/dev/null 2>&1
             echo "Загружаю диапазоны стран (ipdeny.com, может занять минуту)..."
             "$GEOIP_DIR/geoip-l3.sh" update
-            ok "гео-блок активен: ${GEOBLOCK_COUNTRIES}"
+            ok "гео-блок активен: ${GEOBLOCK_COUNTRIES} (порты L3: $PORTS)"
             echo -e "  ${C}L3${N} (firewall) — дроп пакета до стека, первая линия"
             echo -e "  ${C}L7${N} (CrowdSec) — бэкстоп, если L3 пробьют"
             echo -e "  ${G}общий whitelist не затрагивается на обоих уровнях${N}"
@@ -1438,6 +1922,7 @@ apply_geoblock() {
         fi
     else
         [[ -x "$GEOIP_DIR/geoip-l3.sh" ]] && "$GEOIP_DIR/geoip-l3.sh" off >/dev/null 2>&1
+        remove_ipt_chain GEO_BLOCK
         systemctl disable geoip-l3.service >/dev/null 2>&1
         ok "гео-блок очищен (сняты L3 и L7)"
     fi
@@ -1448,16 +1933,16 @@ menu_geoblock() {
         clear
         echo -e "${B}═══ GeoIP — блокировка стран (L3 + L7) ═══${N}"
         if [[ -n "$GEOBLOCK_COUNTRIES" ]]; then
-            echo -e "Блокируются: ${Y}$GEOBLOCK_COUNTRIES${N}"
+            echo -e "Блокируются: ${Y}$GEOBLOCK_COUNTRIES${N}   Порты L3: ${C}$PORTS${N}"
             local l3 l7
             geoip_l3_active && l3="${G}on${N}" || l3="${R}off${N}"
             [[ -f /etc/crowdsec/scenarios/xray-geoblock.yaml ]] && l7="${G}on${N}" || l7="${R}off${N}"
             echo -e "  L3 (firewall, дроп до стека): $l3     L7 (CrowdSec, бэкстоп): $l7"
             echo -e "  гео-банов L7: ${C}$(cscli decisions list -o human 2>/dev/null | grep -ci geoblock || echo 0)${N}"
         else
-            echo -e "Статус: ${R}блок-лист пуст${N}"
+            echo -e "Статус: ${R}блок-лист пуст${N}   Порты L3: ${C}$PORTS${N}"
         fi
-        echo -e "${G}Общий белый список (п. 10) не затрагивается на обоих уровнях.${N}"
+        echo -e "${G}Общий белый список (п. 10) не затрагивается. Порты меняются в п. 11.${N}"
         echo
         echo "  1) Выбрать страны (применяется к L3 и L7)"
         echo "  2) Очистить блок-лист (снять L3 и L7)"
@@ -1490,16 +1975,17 @@ scanner_count()  { ipset list scanner_block 2>/dev/null | grep -c '\.' || echo 0
 write_scanner_files() {
     mkdir -p "$SCANNER_DIR/lists"; chmod 700 "$SCANNER_DIR"
     write_whitelist_helper
+    write_ports_helper
     cat > "$SCANNER_DIR/scanner-guard.sh" <<'SCAN_EOF'
 #!/usr/bin/env bash
 # Блок известных сканерных/гос-сетей: ipset + iptables DROP до стека.
-# Общий белый список: ipset xray_whitelist (из /opt/xray-defense/whitelist.txt).
+# Общий белый список: ipset xray_whitelist. Порты: PORTS из /opt/xray-defense/menu.conf.
 set -uo pipefail
 CONF="/opt/xray-defense/menu.conf"
 WL_HELPER="/opt/xray-defense/whitelist-ipset.sh"
+PORTS_HELPER="/opt/xray-defense/ports-iptables.sh"
 CACHE="/opt/xray-defense/scanner-guard/lists"
 get_conf() { grep -E "^$1=" "$CONF" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"'; }
-PORT="$(get_conf PORT)"; PORT="${PORT:-443}"
 LISTS="$(get_conf SCANNER_LISTS)"
 DROP_LOG="$(get_conf DROP_LOG)"; DROP_LOG="${DROP_LOG:-0}"
 mkdir -p "$CACHE"
@@ -1535,8 +2021,7 @@ apply_rules() {
     iptables -F SCANNER_GUARD
     iptables -A SCANNER_GUARD -m set --match-set xray_whitelist src -j RETURN
     iptables -A SCANNER_GUARD -m set --match-set scanner_block src -j "$tgt"
-    iptables -C INPUT -p tcp --dport "$PORT" -j SCANNER_GUARD 2>/dev/null \
-      || iptables -I INPUT 1 -p tcp --dport "$PORT" -j SCANNER_GUARD
+    [[ -x "$PORTS_HELPER" ]] && "$PORTS_HELPER" apply SCANNER_GUARD
     ipset destroy scanner_allow 2>/dev/null || true
 }
 
@@ -1555,11 +2040,11 @@ case "${1:-apply}" in
     echo "scanner_block: $(ipset list scanner_block 2>/dev/null | grep -c '\.') записей" ;;
   apply) build_sets; apply_rules ;;
   off)
-    iptables -D INPUT -p tcp --dport "$PORT" -j SCANNER_GUARD 2>/dev/null
-    iptables -F SCANNER_GUARD 2>/dev/null
-    iptables -X SCANNER_GUARD 2>/dev/null
-    ipset destroy scanner_block 2>/dev/null
-    ipset destroy scanner_allow 2>/dev/null
+    [[ -x "$PORTS_HELPER" ]] && "$PORTS_HELPER" flush SCANNER_GUARD
+    iptables -F SCANNER_GUARD 2>/dev/null || true
+    iptables -X SCANNER_GUARD 2>/dev/null || true
+    ipset destroy scanner_block 2>/dev/null || true
+    ipset destroy scanner_allow 2>/dev/null || true
     echo "antiscanner снят" ;;
 esac
 SCAN_EOF
@@ -1590,10 +2075,11 @@ apply_scanner() {
             echo "Загружаю списки сканеров (может занять минуту)..."
             "$SCANNER_DIR/scanner-guard.sh" update
             ok "antiscanner активен: $SCANNER_LISTS"
-            echo -e "  ${G}общий whitelist не затрагивается${N} (дроп до стека на порту $PORT)"
+            echo -e "  ${G}общий whitelist не затрагивается${N} (дроп до стека на портах $PORTS)"
         else warn "пропущено — нет ipset"; fi
     else
         [[ -x "$SCANNER_DIR/scanner-guard.sh" ]] && "$SCANNER_DIR/scanner-guard.sh" off >/dev/null 2>&1
+        remove_ipt_chain SCANNER_GUARD
         systemctl disable scanner-guard.service >/dev/null 2>&1
         ok "antiscanner снят"
     fi
@@ -1616,12 +2102,12 @@ menu_scanner() {
         [[ ",$SCANNER_LISTS," == *",antiscanner,"* ]] && a="${G}вкл${N}" || a="${R}выкл${N}"
         [[ ",$SCANNER_LISTS," == *",gov,"* ]] && g="${G}вкл${N}" || g="${R}выкл${N}"
         if scanner_active; then
-            echo -e "Статус: ${G}активен${N}   подсетей в блоке: ${C}$(scanner_count)${N}"
+            echo -e "Статус: ${G}активен${N}   порты: ${C}$PORTS${N}   подсетей в блоке: ${C}$(scanner_count)${N}"
         else
-            echo -e "Статус: ${R}не активен${N}"
+            echo -e "Статус: ${R}не активен${N}   порты: ${C}$PORTS${N}"
         fi
         echo -e "  antiscanner (Censys/Shodan/сканеры): $a    government (гос-сети РФ): $g"
-        echo -e "${G}Общий белый список (п. 10) не затрагивается.${N} Дроп до стека, первая линия."
+        echo -e "${G}Общий белый список (п. 10) не затрагивается. Порты меняются в п. 11.${N}"
         echo
         echo "  1) Вкл/выкл список antiscanner (рекомендуется)"
         echo "  2) Вкл/выкл список government (осторожно — может задеть юзеров)"
@@ -1731,8 +2217,10 @@ whitelist_add_interactive() {
     read -rp "Комментарий (необязательно): " note
 
     local added=0 tok
+    local -a toks=()
     raw="${raw//,/ }"
-    for tok in $raw; do
+    read -ra toks <<< "$raw"
+    for tok in "${toks[@]}"; do
         [[ -z "$tok" ]] && continue
         if ! valid_ip "$tok"; then
             warn "некорректный IP/CIDR — пропущен: $tok"
@@ -1759,8 +2247,12 @@ whitelist_add_interactive() {
 }
 
 whitelist_add_ssh_ip() {
-    local ssh_ip="${SSH_CONNECTION%% *}"
-    [[ -z "$ssh_ip" ]] && ssh_ip="${SSH_CLIENT%% *}"
+    local ssh_ip="${SSH_CONNECTION:-}"
+    ssh_ip="${ssh_ip%% *}"
+    if [[ -z "$ssh_ip" ]]; then
+        ssh_ip="${SSH_CLIENT:-}"
+        ssh_ip="${ssh_ip%% *}"
+    fi
     if [[ -z "$ssh_ip" ]] || ! valid_ip "$ssh_ip"; then
         warn "не удалось определить текущий SSH IP (запущено не по SSH?)"
         return
@@ -1880,6 +2372,142 @@ menu_whitelist() {
     done
 }
 
+# ======================= МЕНЮ ЗАЩИЩАЕМЫХ ПОРТОВ ==============================
+ports_add_interactive() {
+    echo -e "${C}Добавление TCP-портов в общий список${N}"
+    echo "Можно указать один или несколько портов через запятую или пробел (напр. 8443 или 8443, 2053)."
+    read -rp "Порт(ы): " raw
+    [[ -z "$raw" ]] && return
+
+    local candidate="$PORTS" tok p added=0
+    local -a toks=() new_list=()
+    raw="${raw//,/ }"
+    read -ra toks <<< "$raw"
+    for tok in "${toks[@]}"; do
+        if ! valid_port "$tok"; then
+            warn "некорректный порт — пропущен: $tok"
+            continue
+        fi
+        p="$((10#$tok))"
+        if [[ ",$candidate," == *",$p,"* ]]; then
+            warn "уже есть в списке: $p"
+            continue
+        fi
+        candidate="${candidate:+$candidate,}$p"
+        new_list+=("$p")
+        ((added++))
+    done
+
+    (( added == 0 )) && return
+    confirm_ssh_ports "$candidate" "$PORTS" || { warn "добавление отменено"; return; }
+
+    PORTS="$candidate"
+    save_conf
+    ok "добавлены порт(ы): ${new_list[*]} (итого: $PORTS)"
+    echo
+    sync_ports_all 1
+}
+
+ports_remove_interactive() {
+    if (( $(ports_count) <= 1 )); then
+        warn "в списке остался один порт ($PORTS) — нельзя оставить список пустым"
+        return
+    fi
+    echo -e "${C}Удаление TCP-портов из общего списка${N}"
+    echo "Укажи именно номера портов через запятую или пробел (напр. 8443)."
+    read -rp "Порт(ы) для удаления: " raw
+    [[ -z "$raw" ]] && return
+
+    local tok p removed=0 drop_csv="" next_csv=""
+    local -a toks=() cur_arr=() rem_list=()
+    raw="${raw//,/ }"
+    read -ra toks <<< "$raw"
+    for tok in "${toks[@]}"; do
+        if ! valid_port "$tok"; then
+            warn "некорректный порт — пропущен: $tok"
+            continue
+        fi
+        p="$((10#$tok))"
+        if ! ports_has "$p"; then
+            warn "порт $p не найден в списке"
+            continue
+        fi
+        [[ ",$drop_csv," == *",$p,"* ]] && continue
+        drop_csv="${drop_csv:+$drop_csv,}$p"
+        rem_list+=("$p")
+        ((removed++))
+    done
+
+    (( removed == 0 )) && return
+    IFS=',' read -ra cur_arr <<< "$PORTS"
+    for p in "${cur_arr[@]}"; do
+        [[ ",$drop_csv," == *",$p,"* ]] && continue
+        next_csv="${next_csv:+$next_csv,}$p"
+    done
+    if [[ -z "$next_csv" ]]; then
+        warn "нельзя удалить все порты — должен остаться хотя бы один"
+        return
+    fi
+
+    PORTS="$next_csv"
+    save_conf
+    ok "удалены порт(ы): ${rem_list[*]} (остались: $PORTS)"
+    echo
+    sync_ports_all 1
+}
+
+ports_set_interactive() {
+    local old_ports="$PORTS"
+    echo -e "${C}Задать список TCP-портов целиком${N}"
+    echo "Это перезапишет текущий список. Пример: 443,8443,2053"
+    read_ports_prompt "TCP-порты" "$PORTS" || return
+    if [[ "$PORTS_RES" == "$old_ports" ]]; then
+        ok "список портов не изменился ($PORTS)"
+        return
+    fi
+    PORTS="$PORTS_RES"
+    save_conf
+    ok "список портов обновлён: $PORTS"
+    echo
+    sync_ports_all 1
+}
+
+menu_ports() {
+    while true; do
+        clear
+        echo -e "${B}═══ Защищаемые порты (TCP) ═══${N}"
+        echo -e "Конфиг: ${C}$CONFIG_FILE${N}  (${C}PORTS=\"$PORTS\"${N})"
+        echo -e "${G}Действует на все L3/L4-модули защиты:${N}"
+        echo "  iptables SYN-guard • XDP (eBPF, карта target_ports — на лету)"
+        echo "  conntrack-лимит • GeoIP L3 • Antiscanner"
+        echo "  (CrowdSec Xray и SSH brute-force читают логи и к портам не привязаны)"
+        echo
+        echo -e "${C}Текущие порты:${N}"
+        local i=0 p
+        local -a arr=()
+        IFS=',' read -ra arr <<< "$PORTS"
+        for p in "${arr[@]}"; do
+            ((i++))
+            printf "  ${C}%2d${N}) %s/tcp\n" "$i" "$p"
+        done
+
+        echo
+        echo "  1) Добавить порт(ы)"
+        echo "  2) Удалить порт(ы)"
+        echo "  3) Задать список целиком (перезаписать)"
+        echo "  4) Принудительно синхронизировать со всеми модулями"
+        echo "  0) Назад"
+        read -rp "> " c
+        case "$c" in
+            1) ports_add_interactive; pause ;;
+            2) ports_remove_interactive; pause ;;
+            3) ports_set_interactive; pause ;;
+            4) sync_ports_all 1; pause ;;
+            0) return ;;
+        esac
+    done
+}
+
 # ======================= автоустановка и команда ============================
 write_wrapper() {
     [[ -f "$INSTALLED_SCRIPT" ]] || return 0
@@ -1966,7 +2594,7 @@ migrate_legacy_dirs() {
         echo "  • /opt/$m  →  $CONFIG_DIR/$m"
     done
     if ! confirm "Перенести их в $CONFIG_DIR/ и обновить пути в systemd-юнитах (без сброса правил)?"; then
-        warn "Перенос пропущен — старые каталоги оставлены на месте (пункт 12 всё равно их удалит)."
+        warn "Перенос пропущен — старые каталоги оставлены на месте (пункт 13 всё равно их удалит)."
         sleep 1
         return 0
     fi
@@ -2066,12 +2694,12 @@ menu_ipt() {
         clear
         echo -e "${B}═══ SYN guard (iptables) ═══${N}"
         if ipt_active; then
-            echo -e "Статус: ${G}активен${N}  порт ${C}$PORT${N}  лимит ${C}$IPT_THRESHOLD/сек${N}"
+            echo -e "Статус: ${G}активен${N}  порты ${C}$PORTS${N}  лимит ${C}$IPT_THRESHOLD/сек${N}"
             echo -e "Дропнуто пакетов (с момента запуска правила): ${C}$(ipt_blocked)${N}"
         else
-            echo -e "Статус: ${R}не активен${N}"
+            echo -e "Статус: ${R}не активен${N}  порты (по умолчанию): ${C}$PORTS${N}"
         fi
-        echo -e "${G}Общий белый список (п. 10) пропускается без ограничений.${N}"
+        echo -e "${G}Общий белый список (п. 10) пропускается. Порты меняются в п. 11.${N}"
         echo
         echo "  1) Установить"
         echo "  2) Изменить лимит"
@@ -2082,7 +2710,11 @@ menu_ipt() {
         case "$c" in
             1) install_ipt ;;
             2) change_ipt_threshold ;;
-            3) iptables -L SYN_GUARD -n -v 2>/dev/null; echo; iptables -L INPUT -n --line-numbers | head -4; pause ;;
+            3) iptables -L SYN_GUARD -n -v 2>/dev/null || echo "цепочка не создана"
+               echo
+               echo "Переходы в INPUT:"
+               iptables -L INPUT -n --line-numbers 2>/dev/null | grep -E '^num|SYN_GUARD' || echo "  нет"
+               pause ;;
             4) uninstall_ipt ;;
             0) return ;;
         esac
@@ -2095,17 +2727,17 @@ menu_xdp() {
         local m; m="$(xdp_mode)"
         echo -e "${B}═══ XDP SYN guard (eBPF) ═══${N}"
         case "$m" in
-            native)  echo -e "Статус: ${G}NATIVE${N}  порт ${C}$PORT${N}  лимит ${C}$XDP_THRESHOLD/сек${N}" ;;
-            generic) echo -e "Статус: ${Y}GENERIC${N} (без выигрыша над iptables)" ;;
-            off)     echo -e "Статус: ${R}выключен${N}" ;;
+            native)  echo -e "Статус: ${G}NATIVE${N}  порты ${C}$PORTS${N}  лимит ${C}$XDP_THRESHOLD/сек${N}" ;;
+            generic) echo -e "Статус: ${Y}GENERIC${N} (без выигрыша над iptables)  порты ${C}$PORTS${N}" ;;
+            off)     echo -e "Статус: ${R}выключен${N}  порты (по умолчанию): ${C}$PORTS${N}" ;;
         esac
         [[ "$m" != "off" ]] && echo -e "Дропнуто пакетов XDP (накопительно): ${C}$(xdp_blocked)${N}"
-        echo -e "${G}Общий белый список (п. 10) пропускается на уровне eBPF (карта wl_v4).${N}"
+        echo -e "${G}Whitelist (п. 10, wl_v4) и порты (п. 11, target_ports) обновляются на лету.${N}"
         echo
         echo "  1) Проверить сетевую карту (native?)"
         echo "  2) Установить / пересобрать (сборка + загрузка)"
         echo "  3) Изменить лимит"
-        echo "  4) Статус: режим + per-IP карта"
+        echo "  4) Статус: режим + карты target_ports и syn_rate"
         echo "  5) Выключить / удалить"
         echo "  0) Назад"
         read -rp "> " c
@@ -2114,8 +2746,12 @@ menu_xdp() {
             2) install_xdp ;;
             3) change_xdp_threshold ;;
             4) echo "режим: $(xdp_mode)"; echo "xdp_drops: $(xdp_blocked)"; echo
+               echo "Карта защищаемых портов (target_ports):"
+               bpftool map dump name target_ports 2>/dev/null || echo "карта не загружена (пересобери XDP в п. 2)"
+               echo
                echo "Топ отслеживаемых IP (текущее окно):"
-               bpftool map dump name syn_rate 2>/dev/null | head -20 || echo "карта пуста/не загружена"; pause ;;
+               bpftool map dump name syn_rate 2>/dev/null | head -20 || echo "карта пуста/не загружена"
+               pause ;;
             5) uninstall_xdp ;;
             0) return ;;
         esac
@@ -2383,7 +3019,7 @@ uninstall_all() {
     echo "  • цепочки iptables: SYN_GUARD, CONNLIMIT_GUARD, GEO_BLOCK, SCANNER_GUARD, XRAY_LOGDROP"
     echo "  • списки ipset: xray_whitelist, geo_block, scanner_block (и временные/старые)"
     echo "  • конфиги и сценарии xray-defense в /etc/crowdsec"
-    echo "  • rsyslog/logrotate, логи дропов, /etc/sysctl.d/99-syn-hardening.conf и lock-файл"
+    echo "  • rsyslog/logrotate, логи дропов, /etc/sysctl.d/99-syn-hardening.conf и lock-файлы"
     echo "  • каталог $CONFIG_DIR (включая все модули и скрипт) и команда $BIN_WRAPPER"
     echo
     echo -e "${G}НЕ будут затронуты:${N} UFW, Docker, сам CrowdSec (и CROWDSEC_CHAIN), apt-пакеты."
@@ -2487,7 +3123,7 @@ uninstall_all() {
         fi
     fi
 
-    # 6) Логи дропов, rsyslog, logrotate, sysctl и lock-файл
+    # 6) Логи дропов, rsyslog, logrotate, sysctl и lock-файлы
     rm -f /etc/rsyslog.d/30-xray-defense.conf /etc/logrotate.d/xray-defense
     rm -f "${DROPLOG_FILE}" "${DROPLOG_FILE}".*
     if systemctl is-active --quiet rsyslog 2>/dev/null; then
@@ -2498,8 +3134,8 @@ uninstall_all() {
         sysctl --system >/dev/null 2>&1 || true
         ok "удалён /etc/sysctl.d/99-syn-hardening.conf (значения ядра полностью вернутся к дефолтным после ребута)"
     fi
-    rm -f /run/xray-defense-wl.lock
-    ok "логи дропов, конфиги rsyslog/logrotate и lock-файл удалены"
+    rm -f /run/xray-defense-wl.lock /run/xray-defense-ports.lock
+    ok "логи дропов, конфиги rsyslog/logrotate и lock-файлы удалены"
 
     # 7) Каталог xray-defense (включая старые пути в /opt, если остались) и короткая команда
     local d
@@ -2562,11 +3198,11 @@ main_menu() {
         echo -e "${B}╔══════════════════════════════════════════╗${N}"
         echo -e "${B}║   Защита VLESS-ноды — центр управления    ║${N}"
         echo -e "${B}╚══════════════════════════════════════════╝${N}"
-        echo -e " Интерфейс: ${C}$IFACE${N}   Порт: ${C}$PORT${N}   Версия: ${C}v$SCRIPT_VERSION${N}"
+        echo -e " Интерфейс: ${C}$IFACE${N}   Порты: ${C}$PORTS${N}   Версия: ${C}v$SCRIPT_VERSION${N}"
         local up
         case "$UPDATE_STATE" in
             available)
-                echo -e " ${Y}Доступно обновление: v${REMOTE_VERSION} (п. 11)${N}"
+                echo -e " ${Y}Доступно обновление: v${REMOTE_VERSION} (п. 12)${N}"
                 up="${Y}→ v${REMOTE_VERSION}${N}" ;;
             ok)
                 echo -e " ${G}Обновление не требуется (актуальная версия)${N}"
@@ -2587,11 +3223,16 @@ main_menu() {
         sshd_installed && ssh="${G}on${N}" || ssh="${R}off${N}"
         connlimit_active && cl="${G}on${N}" || cl="${R}off${N}"
         [[ -n "$GEOBLOCK_COUNTRIES" ]] && gb="${Y}$GEOBLOCK_COUNTRIES${N}" || gb="${R}off${N}"
-        local sc dl wlc wls
+        local sc dl wlc wls ps
         scanner_active && sc="${G}on${N}" || sc="${R}off${N}"
         [[ "$DROP_LOG" == "1" ]] && dl="${G}on${N}" || dl="${R}off${N}"
         wlc="$(whitelist_count)"
         (( wlc > 0 )) && wls="${G}${wlc} IP${N}" || wls="${Y}пусто${N}"
+        if (( ${#PORTS} <= 18 )); then
+            ps="${C}${PORTS}${N}"
+        else
+            ps="${C}$(ports_count) порт.${N}"
+        fi
 
         echo -e "  1) CrowdSec Xray protection      [$xs]"
         echo -e "  2) SYN guard (iptables)          [$is]  dropped: $(ipt_active && ipt_blocked || echo -)"
@@ -2605,8 +3246,9 @@ main_menu() {
         echo -e "  9) Логи дропов / топ атакующих    [$dl]"
         echo -e "  ─────────────────────────────────────────"
         echo -e " 10) Общий белый список (Whitelist)[$wls]"
-        echo -e " 11) Обновить скрипт               [$up]"
-        echo -e " ${R}12) Удалить xray-defense полностью${N}"
+        echo -e " 11) Защищаемые порты (TCP)        [$ps]"
+        echo -e " 12) Обновить скрипт               [$up]"
+        echo -e " ${R}13) Удалить xray-defense полностью${N}"
         echo -e "  0) Выход"
         echo
         read -rp "> " c
@@ -2621,8 +3263,9 @@ main_menu() {
             8) menu_scanner ;;
             9) menu_droplog ;;
             10) menu_whitelist ;;
-            11) update_script ;;
-            12) uninstall_all ;;
+            11) menu_ports ;;
+            12) update_script ;;
+            13) uninstall_all ;;
             0) clear; exit 0 ;;
         esac
     done
@@ -2633,6 +3276,7 @@ need_root
 self_install "$@"
 load_conf
 init_whitelist
+init_ports
 migrate_legacy_dirs
 echo -ne "Проверяю обновления..."
 check_update 2 4 || true
