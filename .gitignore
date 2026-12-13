@@ -1,0 +1,7 @@
+.env
+menu.conf
+whitelist.txt
+whitelist-ipset.sh
+*.bak
+*.log
+rev.*/
