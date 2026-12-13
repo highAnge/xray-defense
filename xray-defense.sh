@@ -13,13 +13,19 @@
 #     8) Antiscanner (сканеры/гос-сети)
 #     9) Логи дропов / топ атакующих
 #    10) Общий белый список (Whitelist) — действует на ВСЕ модули выше
-#    11) Полное удаление xray-defense
+#    11) Обновление скрипта с GitHub
+#    12) Полное удаление xray-defense
 #
 # Запуск:  sudo bash xray-defense.sh  (после первого запуска: xray-defense)
 #
 set -uo pipefail   # НЕ -e: меню должно переживать ошибки отдельных команд
 
 # ============================ КОНФИГ ========================================
+SCRIPT_VERSION="3.3.0"
+UPDATE_REPO="highAnge/xray-defense"
+UPDATE_BRANCH="main"
+UPDATE_URL="https://raw.githubusercontent.com/${UPDATE_REPO}/${UPDATE_BRANCH}/xray-defense.sh"
+
 CONFIG_DIR="/opt/xray-defense"
 INSTALLED_SCRIPT="$CONFIG_DIR/xray-defense.sh"
 BIN_WRAPPER="/usr/local/bin/xray-defense"
@@ -1708,7 +1714,7 @@ menu_droplog() {
             1) enable_drop_logging; pause ;;
             2) disable_drop_logging; pause ;;
             3) top_attackers; pause ;;
-            4) echo "(Ctrl+C — назад)"; trap ':' INT; tail -f "$DROPLOG_FILE" 2>/dev/null
+            4) echo "(Ctrl+C — назад)"; trap ':' INT; tail -F "$DROPLOG_FILE"
                trap 'echo; echo -e "${R}Прервано пользователем.${N}"; exit 130' INT ;;
             0) return ;;
         esac
@@ -1960,7 +1966,7 @@ migrate_legacy_dirs() {
         echo "  • /opt/$m  →  $CONFIG_DIR/$m"
     done
     if ! confirm "Перенести их в $CONFIG_DIR/ и обновить пути в systemd-юнитах (без сброса правил)?"; then
-        warn "Перенос пропущен — старые каталоги оставлены на месте (пункт 11 всё равно их удалит)."
+        warn "Перенос пропущен — старые каталоги оставлены на месте (пункт 12 всё равно их удалит)."
         sleep 1
         return 0
     fi
@@ -2133,6 +2139,198 @@ stats_dashboard() {
     echo -e "${C}XDP:${N} накопительный счётчик, без времени"
     if [[ "$(xdp_mode)" != "off" ]]; then echo "  xdp_drops: $(xdp_blocked)"; else echo "  выключен"; fi
     pause
+}
+
+# ============================ ОБНОВЛЕНИЕ СКРИПТА ============================
+UPDATE_STATE="unknown"   # ok | available | ahead | error | unknown
+REMOTE_VERSION=""
+UPDATE_ERR=""
+
+extract_script_version() {
+    tr -d '\r' | sed -nE "s/^SCRIPT_VERSION=[\"']?v?([0-9]+(\.[0-9]+){1,3})[\"']?[[:space:]]*(#.*)?$/\1/p" | awk 'NR==1{print}'
+}
+
+# Возвращает 0, если версия $1 строго больше $2 (напр. 3.10.0 > 3.9.0)
+ver_gt() {
+    local a="${1#v}" b="${2#v}"
+    [[ "$a" =~ ^[0-9]+(\.[0-9]+)*$ && "$b" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
+    [[ "$a" == "$b" ]] && return 1
+    local IFS='.'
+    local -a va=($a) vb=($b)
+    local max=${#va[@]} i x y
+    (( ${#vb[@]} > max )) && max=${#vb[@]}
+    for (( i = 0; i < max; i++ )); do
+        x=$(( 10#${va[i]:-0} ))
+        y=$(( 10#${vb[i]:-0} ))
+        (( x > y )) && return 0
+        (( x < y )) && return 1
+    done
+    return 1
+}
+
+check_update() {
+    local cto="${1:-2}" mto="${2:-4}"
+    UPDATE_STATE="unknown"
+    REMOTE_VERSION=""
+    UPDATE_ERR=""
+
+    if ! command -v curl >/dev/null 2>&1; then
+        UPDATE_STATE="error"
+        UPDATE_ERR="не установлен curl"
+        return 1
+    fi
+
+    local resp http_code head_data curl_rc=0
+    resp="$(curl -sSL --connect-timeout "$cto" --max-time "$mto" \
+        -H 'Cache-Control: no-cache' -r 0-4095 \
+        -w '\n%{http_code}' "$UPDATE_URL" 2>/dev/null)" || curl_rc=$?
+
+    if (( curl_rc != 0 )); then
+        UPDATE_STATE="error"
+        UPDATE_ERR="нет связи с GitHub"
+        return 1
+    fi
+
+    http_code="${resp##*$'\n'}"
+    head_data="${resp%$'\n'*}"
+    if [[ "$http_code" != "200" && "$http_code" != "206" ]]; then
+        UPDATE_STATE="error"
+        UPDATE_ERR="HTTP $http_code"
+        return 1
+    fi
+
+    REMOTE_VERSION="$(printf '%s\n' "$head_data" | extract_script_version)"
+    if [[ -z "$REMOTE_VERSION" ]]; then
+        UPDATE_STATE="error"
+        UPDATE_ERR="не найдена SCRIPT_VERSION"
+        return 1
+    fi
+
+    if ver_gt "$REMOTE_VERSION" "$SCRIPT_VERSION"; then
+        UPDATE_STATE="available"
+    elif ver_gt "$SCRIPT_VERSION" "$REMOTE_VERSION"; then
+        UPDATE_STATE="ahead"
+    else
+        UPDATE_STATE="ok"
+    fi
+    return 0
+}
+
+update_script() {
+    clear
+    echo -e "${B}═══ Обновление xray-defense ═══${N}"
+    echo -e "Текущая версия : ${C}v${SCRIPT_VERSION}${N}"
+    echo -e "Источник       : ${C}${UPDATE_URL}${N}"
+    echo -e "Путь установки : ${C}${INSTALLED_SCRIPT}${N}"
+    echo
+    echo "Проверяю версию на GitHub..."
+    check_update 5 10 || true
+
+    case "$UPDATE_STATE" in
+        available)
+            echo -e "${Y}Доступна новая версия: v${REMOTE_VERSION} (установлена: v${SCRIPT_VERSION})${N}"
+            echo "Настройки, белый список и активные модули в $CONFIG_DIR сохранятся."
+            echo
+            confirm "Скачать и установить v${REMOTE_VERSION}?" || { pause; return; }
+            ;;
+        ok)
+            echo -e "${G}Обновление не требуется — установлена актуальная версия v${SCRIPT_VERSION}.${N}"
+            echo "  (кэш raw.githubusercontent.com обновляется до 5 минут после git push)"
+            echo
+            confirm "Принудительно переустановить файл с GitHub?" || { pause; return; }
+            ;;
+        ahead)
+            echo -e "${G}Обновление не требуется — локальная версия v${SCRIPT_VERSION} новее GitHub (v${REMOTE_VERSION}).${N}"
+            echo "  (кэш raw.githubusercontent.com обновляется до 5 минут после git push)"
+            echo
+            confirm "Всё равно перезаписать версией v${REMOTE_VERSION} с GitHub?" || { pause; return; }
+            ;;
+        *)
+            die "Не удалось проверить обновление: ${UPDATE_ERR:-неизвестная ошибка}"
+            echo "  Проверь интернет, доступность raw.githubusercontent.com и что репозиторий публичный."
+            pause
+            return
+            ;;
+    esac
+
+    local tmp err_file
+    tmp="$(mktemp /tmp/xray-defense-upd.XXXXXX)" || { die "Не удалось создать временный файл"; pause; return; }
+
+    echo "Скачиваю скрипт..."
+    if ! curl -fsSL --connect-timeout 5 --max-time 30 -H 'Cache-Control: no-cache' "$UPDATE_URL" -o "$tmp" || [[ ! -s "$tmp" ]]; then
+        rm -f "$tmp"
+        die "Ошибка загрузки файла с GitHub — текущая версия не затронута"
+        pause
+        return
+    fi
+
+    if grep -q $'\r' "$tmp"; then
+        warn "В скачанном файле найдены переносы CRLF — конвертирую в LF"
+        sed -i 's/\r$//' "$tmp"
+    fi
+
+    local first_line=""
+    IFS= read -r first_line < "$tmp" || true
+    if [[ "$first_line" != "#!/usr/bin/env bash" && "$first_line" != "#!/bin/bash" ]]; then
+        rm -f "$tmp"
+        die "Скачанный файл не похож на bash-скрипт (первая строка: ${first_line:0:60})"
+        pause
+        return
+    fi
+
+    if ! grep -q '^SCRIPT_VERSION=' "$tmp"; then
+        rm -f "$tmp"
+        die "В скачанном файле отсутствует SCRIPT_VERSION — обновление отменено"
+        pause
+        return
+    fi
+
+    err_file="$(mktemp /tmp/xray-defense-err.XXXXXX)" || { rm -f "$tmp"; die "Не удалось создать временный файл"; pause; return; }
+    if ! bash -n "$tmp" 2>"$err_file"; then
+        die "Ошибка синтаксиса в скачанном файле — обновление отменено:"
+        cat "$err_file" >&2
+        rm -f "$tmp" "$err_file"
+        pause
+        return
+    fi
+    rm -f "$err_file"
+
+    if [[ -f "$INSTALLED_SCRIPT" ]] && cmp -s "$tmp" "$INSTALLED_SCRIPT"; then
+        rm -f "$tmp"
+        ok "Содержимое файла совпадает с установленным — перезапись не требуется"
+        pause
+        return
+    fi
+
+    local new_ver
+    new_ver="$(extract_script_version < "$tmp")"
+    [[ -z "$new_ver" ]] && new_ver="${REMOTE_VERSION:-unknown}"
+
+    mkdir -p "$CONFIG_DIR"
+    chmod 700 "$CONFIG_DIR"
+    if [[ -f "$INSTALLED_SCRIPT" ]]; then
+        cp -a "$INSTALLED_SCRIPT" "${INSTALLED_SCRIPT}.prev" 2>/dev/null || true
+        chmod 600 "${INSTALLED_SCRIPT}.prev" 2>/dev/null || true
+    fi
+
+    if install -m 700 -o root -g root "$tmp" "${INSTALLED_SCRIPT}.tmp" \
+       && mv -f "${INSTALLED_SCRIPT}.tmp" "$INSTALLED_SCRIPT"; then
+        rm -f "$tmp"
+        write_wrapper
+        ok "Скрипт обновлён: v${SCRIPT_VERSION} → v${new_ver} ($INSTALLED_SCRIPT)"
+        [[ -f "${INSTALLED_SCRIPT}.prev" ]] && echo "  Резервная копия прошлой версии: ${INSTALLED_SCRIPT}.prev"
+        if [[ -f /usr/local/sbin/xray-defense.sh ]]; then
+            warn "Обнаружена старая копия /usr/local/sbin/xray-defense.sh — её можно удалить вручную (rm -f /usr/local/sbin/xray-defense.sh)"
+        fi
+        echo
+        read -rp "Нажми Enter, чтобы перезапустить меню в новой версии..."
+        unset XRAY_DEFENSE_REEXEC
+        exec "$INSTALLED_SCRIPT"
+    else
+        rm -f "$tmp" "${INSTALLED_SCRIPT}.tmp"
+        die "Не удалось записать $INSTALLED_SCRIPT — текущая версия не затронута"
+        pause
+    fi
 }
 
 # ============================ ПОЛНОЕ УДАЛЕНИЕ ===============================
@@ -2364,7 +2562,22 @@ main_menu() {
         echo -e "${B}╔══════════════════════════════════════════╗${N}"
         echo -e "${B}║   Защита VLESS-ноды — центр управления    ║${N}"
         echo -e "${B}╚══════════════════════════════════════════╝${N}"
-        echo -e " Интерфейс: ${C}$IFACE${N}   Порт: ${C}$PORT${N}"
+        echo -e " Интерфейс: ${C}$IFACE${N}   Порт: ${C}$PORT${N}   Версия: ${C}v$SCRIPT_VERSION${N}"
+        local up
+        case "$UPDATE_STATE" in
+            available)
+                echo -e " ${Y}Доступно обновление: v${REMOTE_VERSION} (п. 11)${N}"
+                up="${Y}→ v${REMOTE_VERSION}${N}" ;;
+            ok)
+                echo -e " ${G}Обновление не требуется (актуальная версия)${N}"
+                up="${G}актуально${N}" ;;
+            ahead)
+                echo -e " ${G}Обновление не требуется (локальная новее v${REMOTE_VERSION})${N}"
+                up="${G}v${SCRIPT_VERSION}${N}" ;;
+            *)
+                echo -e " ${R}!${N} Не удалось проверить обновления (${UPDATE_ERR:-ошибка})"
+                up="${R}ошибка${N}" ;;
+        esac
         echo
         local xs is xm
         xray_installed && xs="${G}on${N}" || xs="${R}off${N}"
@@ -2392,7 +2605,8 @@ main_menu() {
         echo -e "  9) Логи дропов / топ атакующих    [$dl]"
         echo -e "  ─────────────────────────────────────────"
         echo -e " 10) Общий белый список (Whitelist)[$wls]"
-        echo -e " ${R}11) Удалить xray-defense полностью${N}"
+        echo -e " 11) Обновить скрипт               [$up]"
+        echo -e " ${R}12) Удалить xray-defense полностью${N}"
         echo -e "  0) Выход"
         echo
         read -rp "> " c
@@ -2407,7 +2621,8 @@ main_menu() {
             8) menu_scanner ;;
             9) menu_droplog ;;
             10) menu_whitelist ;;
-            11) uninstall_all ;;
+            11) update_script ;;
+            12) uninstall_all ;;
             0) clear; exit 0 ;;
         esac
     done
@@ -2419,4 +2634,7 @@ self_install "$@"
 load_conf
 init_whitelist
 migrate_legacy_dirs
+echo -ne "Проверяю обновления..."
+check_update 2 4 || true
+echo -ne "\r\033[K"
 main_menu
