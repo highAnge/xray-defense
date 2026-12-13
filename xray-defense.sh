@@ -21,7 +21,7 @@
 set -uo pipefail   # НЕ -e: меню должно переживать ошибки отдельных команд
 
 # ============================ КОНФИГ ========================================
-SCRIPT_VERSION="3.3.0"
+SCRIPT_VERSION="3.3.1"
 UPDATE_REPO="highAnge/xray-defense"
 UPDATE_BRANCH="main"
 UPDATE_URL="https://raw.githubusercontent.com/${UPDATE_REPO}/${UPDATE_BRANCH}/xray-defense.sh"
@@ -45,8 +45,8 @@ LOG_PATH="/var/log/remnanode/access.log"
 PORT=443
 IPT_THRESHOLD=50          # iptables: SYN/сек на один IP
 IPT_BURST=200
-XDP_THRESHOLD=50          # XDP: SYN/сек на один IP
-XRAY_FLOOD_CAP=100        # capacity для xray-target-flood
+XDP_THRESHOLD=100          # XDP: SYN/сек на один IP
+XRAY_FLOOD_CAP=700        # capacity для xray-target-flood
 XRAY_SMTP_CAP=5           # capacity для xray-smtp-abuse
 GEOBLOCK_COUNTRIES=""     # ISO-коды стран для блокировки, через запятую (напр. CN,IN)
 CONNLIMIT=400             # макс одновременных соединений с одного IP (conntrack)
